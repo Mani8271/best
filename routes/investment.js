@@ -700,6 +700,8 @@ router.post("/admin/fix-balances", auth, isAdmin, async (req, res) => {
             if (typeof meta === "string") {
               try { meta = JSON.parse(meta); } catch { meta = {}; }
             }
+            // Referral (SPOT) withdrawals never touch ROI / Commission / Wallet.balance — handled in spot debits below
+            if (String(meta.walletType || "").toUpperCase() === "SPOT") continue;
             const desc = String(txn.description || "");
             const status = meta.status || (desc.includes("REJECTED") ? "REJECTED" : desc.includes("PAID/APPROVED") ? "APPROVED" : "PENDING");
 
@@ -730,7 +732,12 @@ router.post("/admin/fix-balances", auth, isAdmin, async (req, res) => {
           `SELECT SUM(amount) AS sumSpotDebits FROM WalletTransactions WHERE walletId = :walletId AND type = 'DEBIT' AND JSON_EXTRACT(meta, '$.walletType') = 'SPOT' AND status IN ('APPROVED', 'PENDING')`,
           { replacements: { walletId: wallet.id }, transaction: t }
         );
-        const totalSpotDebits = Math.round((Number(spotDebitResult[0]?.sumSpotDebits || 0) + Number.EPSILON) * 100) / 100;
+        // Referral withdrawals via /api/investment/withdraw/request (PENDING + APPROVED; REJECTED were refunded)
+        const [spotIwResult] = await sequelize.query(
+          `SELECT SUM(amount) AS sumSpotIw FROM InvestmentWithdrawals WHERE userId = :uId AND walletType = 'SPOT' AND status IN ('APPROVED', 'PENDING')`,
+          { replacements: { uId }, transaction: t }
+        );
+        const totalSpotDebits = Math.round((Number(spotDebitResult[0]?.sumSpotDebits || 0) + Number(spotIwResult[0]?.sumSpotIw || 0) + Number.EPSILON) * 100) / 100;
         const totalSpotBalance = Math.max(0, Math.round((totalSpotEarned - totalSpotDebits + Number.EPSILON) * 100) / 100);
 
         const [walletBalResult] = await sequelize.query(
@@ -1509,6 +1516,32 @@ async function getReferralHistory(userId, query = {}) {
     }
   }
 
+  // Debits: referral withdrawals made via POST /api/investment/withdraw/request (walletType = SPOT)
+  const spotInvestmentWithdrawals = await InvestmentWithdrawal.findAll({ where: { userId, walletType: "SPOT" } });
+  for (const row of spotInvestmentWithdrawals) {
+    const amount = Number(row.amount || 0);
+    if (row.status !== "REJECTED") totalWithdrawn += amount;
+    items.push({
+      id: `IW-${row.id}`,
+      type: "DEBIT",
+      category: "WITHDRAWAL",
+      amount,
+      status: row.status,
+      netAmount: amount,
+      totalDeduction: 0,
+      payoutMethod: "BANK",
+      transactionId: row.utrNumber || null,
+      adminNote: row.adminRemark || null,
+      date: istDate(row.createdAt),
+      time: istTime(row.createdAt),
+      createdAt: row.createdAt,
+      description:
+        row.status === "REJECTED"
+          ? `Referral withdrawal of ₹${amount.toLocaleString("en-IN")} rejected, amount returned to referral balance`
+          : `Referral withdrawal of ₹${amount.toLocaleString("en-IN")} (${row.status})`,
+    });
+  }
+
   const filtered = typeFilter === "CREDIT" || typeFilter === "DEBIT" ? items.filter((i) => i.type === typeFilter) : items;
   filtered.sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
 
@@ -1575,9 +1608,11 @@ async function getWithdrawalHistory(userId, query = {}) {
   const investmentRows = await InvestmentWithdrawal.findAll({ where: { userId } });
   for (const row of investmentRows) {
     const amount = Number(row.amount || 0);
+    const isSpotRow = String(row.walletType || "MAIN").toUpperCase() === "SPOT";
     items.push({
       id: `I-${row.id}`,
-      source: "INVESTMENT",
+      source: isSpotRow ? "SPOT" : "INVESTMENT",
+      walletType: isSpotRow ? "SPOT" : "MAIN",
       amount,
       netAmount: amount,
       totalDeduction: 0,
@@ -1593,7 +1628,7 @@ async function getWithdrawalHistory(userId, query = {}) {
       date: istDate(row.createdAt),
       time: istTime(row.createdAt),
       createdAt: row.createdAt,
-      description: `Withdrawal of ₹${amount.toLocaleString("en-IN")} (${row.status})`,
+      description: `${isSpotRow ? "Referral w" : "W"}ithdrawal of ₹${amount.toLocaleString("en-IN")} (${row.status})`,
     });
   }
 
@@ -1769,6 +1804,11 @@ async function getPendingWithdrawals() {
   return out;
 }
 
+// Money columns shown in the withdraw reports; a row with all of them 0 is hidden
+const CYCLE_AMOUNT_KEYS = ["roi", "commission", "totalEarned", "transferredOnPayoutDay", "availableBalance", "referralBalance", "pendingWithdrawal"];
+const OVERALL_AMOUNT_KEYS = ["totalEarned", "totalWithdrawn", "totalPaidToBank", "pendingWithdrawal", "currentBalance"];
+const hasAnyAmount = (row, keys) => keys.some((k) => Math.abs(Number(row[k] || 0)) > 0.004);
+
 const bankOf = (r) =>
   r.accountNumber
     ? { accountHolderName: r.accountHolderName, accountNumber: r.accountNumber, ifscCode: r.ifscCode, bankName: r.bankName }
@@ -1840,6 +1880,8 @@ async function getPayoutCycleReport(query = {}) {
     };
   });
 
+  // Hide users with nothing to show (every amount 0) unless showAll=true
+  if (String(query.showAll) !== "true") users = users.filter((u) => hasAnyAmount(u, CYCLE_AMOUNT_KEYS));
   if (String(query.onlyEarning) === "true") users = users.filter((u) => u.totalEarned > 0);
   users.sort((a, b) => b.totalEarned - a.totalEarned || String(a.name || "").localeCompare(String(b.name || "")));
 
@@ -1868,7 +1910,7 @@ async function getPayoutCycleReport(query = {}) {
  * and what is still held in their balances. Earnings come from the daily credits, so duplicate payout
  * transfers do not inflate them.
  */
-async function getOverallPayoutReport() {
+async function getOverallPayoutReport(query = {}) {
   const [base, earnings, invW, walW, pending] = await Promise.all([
     getInvestorBase(),
     sequelize.query(
@@ -1902,7 +1944,7 @@ async function getOverallPayoutReport() {
   const invMap = byUserId(invW);
   const walMap = byUserId(walW);
 
-  const users = base.map((r) => {
+  let users = base.map((r) => {
     const uId = Number(r.userId);
     const e = earnMap.get(uId);
     const iw = invMap.get(uId);
@@ -1942,6 +1984,9 @@ async function getOverallPayoutReport() {
       bank: bankOf(r),
     };
   });
+
+  // Hide users with nothing to show (every amount 0) unless showAll=true
+  if (String(query.showAll) !== "true") users = users.filter((u) => hasAnyAmount(u, OVERALL_AMOUNT_KEYS));
 
   users.sort((a, b) => b.totalEarned - a.totalEarned || String(a.name || "").localeCompare(String(b.name || "")));
 
@@ -1988,7 +2033,7 @@ router.get("/admin/payout-report/cycle", auth, isAdmin, async (req, res) => {
  */
 router.get("/admin/payout-report/overall", auth, isAdmin, async (req, res) => {
   try {
-    const result = await getOverallPayoutReport();
+    const result = await getOverallPayoutReport(req.query);
     return res.status(200).json({ success: true, ...result });
   } catch (err) {
     console.error("Admin Overall Payout Report Error:", err);
@@ -2690,11 +2735,23 @@ router.post("/withdraw/request", auth, async (req, res) => {
   try {
     const userId = req.user.id;
     const { amount } = req.body;
+    const walletType = String(req.body.walletType || "MAIN").trim().toUpperCase();
 
-    const numAmount = Number(amount);
+    if (!["MAIN", "SPOT"].includes(walletType)) {
+      await t.rollback();
+      return res.status(400).json({ msg: "walletType must be MAIN or SPOT" });
+    }
+    const isSpot = walletType === "SPOT";
+
+    const numAmount = round2(Number(amount));
     const MIN_WITHDRAWAL = await getSettingNumber("INVESTMENT_MIN_WITHDRAWAL", 2500);
 
-    if (!numAmount || isNaN(numAmount) || numAmount < MIN_WITHDRAWAL) {
+    // Referral (SPOT) withdrawals: any positive amount; normal withdrawals: minimum applies
+    if (isSpot && (!numAmount || isNaN(numAmount) || numAmount <= 0)) {
+      await t.rollback();
+      return res.status(400).json({ msg: "Please enter a valid withdrawal amount." });
+    }
+    if (!isSpot && (!numAmount || isNaN(numAmount) || numAmount < MIN_WITHDRAWAL)) {
       await t.rollback();
       return res.status(400).json({
         msg: `Minimum withdrawal amount is ₹${MIN_WITHDRAWAL.toLocaleString("en-IN")}`,
@@ -2731,20 +2788,41 @@ router.post("/withdraw/request", auth, async (req, res) => {
       lock: t.LOCK.UPDATE,
     });
 
+    if (isSpot) {
+      // Referral withdrawal: deduct ONLY from the referral (spot) balance.
+      // Wallet.spotBalance is the source of truth; Investment.spotBalance is kept in sync.
+      const currentSpot = round2(Number(wallet ? wallet.spotBalance || 0 : investment.spotBalance || 0));
+      if (numAmount > currentSpot) {
+        await t.rollback();
+        return res.status(400).json({
+          msg: `Insufficient referral balance. Available: ₹${currentSpot.toLocaleString("en-IN")}, Requested: ₹${numAmount.toLocaleString("en-IN")}`,
+        });
+      }
+
+      const newSpot = round2(currentSpot - numAmount);
+      investment.spotBalance = newSpot;
+      await investment.save({ transaction: t });
+      if (wallet) {
+        wallet.spotBalance = newSpot;
+        wallet.totalBalance = round2(Number(wallet.balance || 0) + newSpot + Number(wallet.lockedBalance || 0));
+        await wallet.save({ transaction: t });
+      }
+    }
+
     const currentRoi = Number(investment.roiBalance || 0);
     const currentComm = Number(investment.commissionBalance || 0);
     const currentWalletBal = Number(wallet?.balance || 0);
     const totalAvailable = currentRoi + currentComm + currentWalletBal;
 
-    if (numAmount > totalAvailable) {
+    if (!isSpot && numAmount > totalAvailable) {
       await t.rollback();
       return res.status(400).json({
         msg: `Insufficient available balance. Available: ₹${totalAvailable.toLocaleString("en-IN")}, Requested: ₹${numAmount.toLocaleString("en-IN")}`,
       });
     }
 
-    // 2. Deduct amount from balances (prioritize ROI balance -> commission balance -> wallet balance)
-    let remainingToDeduct = numAmount;
+    // 2. Normal withdrawal: deduct from balances (prioritize ROI balance -> commission balance -> wallet balance)
+    let remainingToDeduct = isSpot ? 0 : numAmount;
     if (currentRoi >= remainingToDeduct) {
       investment.roiBalance = currentRoi - remainingToDeduct;
       remainingToDeduct = 0;
@@ -2772,6 +2850,7 @@ router.post("/withdraw/request", auth, async (req, res) => {
         userId,
         investmentId: investment.id,
         amount: numAmount,
+        walletType,
         status: "PENDING",
         bankAccountNumber: bankDetail.accountNumber,
         ifscCode: bankDetail.ifscCode,
@@ -2787,9 +2866,10 @@ router.post("/withdraw/request", auth, async (req, res) => {
         userId,
         type: "WITHDRAWAL",
         amount: numAmount,
-        description: `Withdrawal request of ₹${numAmount.toLocaleString("en-IN")} submitted (Status: PENDING)`,
+        description: `${isSpot ? "Referral " : ""}Withdrawal request of ₹${numAmount.toLocaleString("en-IN")} submitted (Status: PENDING)`,
         meta: {
           withdrawalId: withdrawalReq.id,
+          walletType,
           status: "PENDING",
           bankAccountNumber: bankDetail.accountNumber,
           ifscCode: bankDetail.ifscCode,
@@ -2803,7 +2883,9 @@ router.post("/withdraw/request", auth, async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      msg: `Withdrawal request of ₹${numAmount.toLocaleString("en-IN")} submitted successfully using your saved Investment Bank Details. Pending Admin manual payout.`,
+      msg: `${isSpot ? "Referral w" : "W"}ithdrawal request of ₹${numAmount.toLocaleString("en-IN")} submitted successfully using your saved Investment Bank Details. Pending Admin manual payout.`,
+      walletType,
+      ...(isSpot ? { referralBalance: Number(investment.spotBalance || 0) } : {}),
       withdrawal: withdrawalReq,
       attachedBankDetails: {
         accountNumber: bankDetail.accountNumber,
@@ -2851,11 +2933,16 @@ router.get("/withdraw/my-requests", auth, async (req, res) => {
  */
 router.get("/admin/withdrawals", auth, isAdmin, async (req, res) => {
   try {
-    const { status, fromDate, toDate, from, to } = req.query;
+    const { status, fromDate, toDate, from, to, walletType } = req.query;
 
     let whereClause = {};
     if (status && status.toUpperCase() !== "ALL" && ["PENDING", "APPROVED", "REJECTED"].includes(status.toUpperCase())) {
       whereClause.status = status.toUpperCase();
+    }
+    // walletType=SPOT -> referral withdrawals only, MAIN -> normal withdrawals only, ALL/empty -> both
+    const wt = String(walletType || "").trim().toUpperCase();
+    if (["MAIN", "SPOT"].includes(wt)) {
+      whereClause.walletType = wt;
     }
 
     const startDateStr = fromDate || from;
@@ -2940,6 +3027,8 @@ router.post("/admin/withdrawals/:id/process", auth, isAdmin, async (req, res) =>
 
     const isApprove = action.toUpperCase() === "APPROVE";
     const numAmount = Number(withdrawal.amount);
+    const isSpotWithdrawal = String(withdrawal.walletType || "MAIN").toUpperCase() === "SPOT";
+    const walletLabel = isSpotWithdrawal ? "Referral " : "";
 
     if (isApprove) {
       withdrawal.status = "APPROVED";
@@ -2968,9 +3057,10 @@ router.post("/admin/withdrawals/:id/process", auth, isAdmin, async (req, res) =>
           type: "WITHDRAWAL",
           amount: numAmount,
           createdAdminId: req.user.id,
-          description: `Withdrawal of ₹${numAmount.toLocaleString("en-IN")} PAID/APPROVED (UTR: ${withdrawal.utrNumber})`,
+          description: `${walletLabel}Withdrawal of ₹${numAmount.toLocaleString("en-IN")} PAID/APPROVED (UTR: ${withdrawal.utrNumber})`,
           meta: {
             withdrawalId: withdrawal.id,
+            walletType: isSpotWithdrawal ? "SPOT" : "MAIN",
             status: "APPROVED",
             utrNumber: withdrawal.utrNumber,
             adminRemark: withdrawal.adminRemark,
@@ -2992,7 +3082,24 @@ router.post("/admin/withdrawals/:id/process", auth, isAdmin, async (req, res) =>
         lock: t.LOCK.UPDATE,
       });
 
-      if (investment) {
+      if (isSpotWithdrawal) {
+        // Referral withdrawal rejected: refund back to the referral (spot) balance
+        const wallet = await Wallet.findOne({
+          where: { userId: withdrawal.userId },
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+        const newSpot = round2(Number(wallet ? wallet.spotBalance || 0 : investment?.spotBalance || 0) + numAmount);
+        if (wallet) {
+          wallet.spotBalance = newSpot;
+          wallet.totalBalance = round2(Number(wallet.balance || 0) + newSpot + Number(wallet.lockedBalance || 0));
+          await wallet.save({ transaction: t });
+        }
+        if (investment) {
+          investment.spotBalance = newSpot;
+          await investment.save({ transaction: t });
+        }
+      } else if (investment) {
         investment.roiBalance = Number(investment.roiBalance || 0) + numAmount;
         await investment.save({ transaction: t });
       }
@@ -3004,9 +3111,10 @@ router.post("/admin/withdrawals/:id/process", auth, isAdmin, async (req, res) =>
           type: "WITHDRAWAL",
           amount: numAmount,
           createdAdminId: req.user.id,
-          description: `Withdrawal request of ₹${numAmount.toLocaleString("en-IN")} REJECTED by Admin. Amount refunded to wallet.`,
+          description: `${walletLabel}Withdrawal request of ₹${numAmount.toLocaleString("en-IN")} REJECTED by Admin. Amount refunded to ${isSpotWithdrawal ? "referral balance" : "wallet"}.`,
           meta: {
             withdrawalId: withdrawal.id,
+            walletType: isSpotWithdrawal ? "SPOT" : "MAIN",
             status: "REJECTED",
             adminRemark: withdrawal.adminRemark,
           },

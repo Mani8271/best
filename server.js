@@ -233,6 +233,7 @@ PairMatch.belongsTo(User, { foreignKey: "rightUserId", as: "rightUser" });
       // 0. Ensure spotBalance and updated ENUMs exist in DB tables
       await sequelize.query(`ALTER TABLE Wallets ADD COLUMN spotBalance DECIMAL(10,2) NOT NULL DEFAULT 0.00;`).catch(() => { });
       await sequelize.query(`ALTER TABLE Investments ADD COLUMN spotBalance DECIMAL(12,2) NOT NULL DEFAULT 0.00;`).catch(() => { });
+      await sequelize.query(`ALTER TABLE InvestmentWithdrawals ADD COLUMN walletType VARCHAR(10) NOT NULL DEFAULT 'MAIN';`).catch(() => { });
       await sequelize.query(`ALTER TABLE Users MODIFY COLUMN status ENUM('ACTIVE', 'INACTIVE', 'INACTIVE_BY_ADMIN') NOT NULL DEFAULT 'INACTIVE';`).catch(() => { });
 
       // Old DBs have InvestmentTransactions.type as an ENUM missing newer types (DAILY_ROI, DAILY_LEVEL_COMMISSION,

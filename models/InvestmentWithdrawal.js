@@ -16,6 +16,12 @@ const InvestmentWithdrawal = sequelize.define(
       type: DataTypes.DECIMAL(12, 2),
       allowNull: false,
     },
+    // MAIN = normal withdrawal (ROI / commission / available balance), SPOT = referral balance withdrawal
+    walletType: {
+      type: DataTypes.STRING(10),
+      allowNull: false,
+      defaultValue: "MAIN",
+    },
     status: {
       type: DataTypes.ENUM("PENDING", "APPROVED", "REJECTED"),
       allowNull: false,
